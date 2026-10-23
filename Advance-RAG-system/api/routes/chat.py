@@ -1,7 +1,3 @@
-"""
-api/routes/chat.py
-"""
-
 import json
 import traceback
 from typing import Optional

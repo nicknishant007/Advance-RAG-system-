@@ -1,7 +1,3 @@
-"""
-api/services/ingest_service.py
-"""
-
 from pathlib import Path
 import shutil
 import uuid

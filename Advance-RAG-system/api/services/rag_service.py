@@ -1,7 +1,3 @@
-"""
-api/services/rag_service.py
-"""
-
 from typing import Generator, List
 
 # ----------------------------------------------------------------------

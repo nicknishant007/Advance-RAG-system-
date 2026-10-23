@@ -1,7 +1,3 @@
-"""
-api/routes/ingest.py
-"""
-
 import traceback
 
 from fastapi import (
