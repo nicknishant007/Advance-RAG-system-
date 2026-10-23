@@ -182,7 +182,10 @@ storage/
 │
 main.py
 ```
-<img src="Advance-RAG-system/images/pic3.png" width="700">
+#RAW PIC
+<img src="images/pic3.jpg" width="700">
+#Dashboard
+<img src="images/dash.jpg" width="700">
 ---
 
 # 🔄 Ingestion Pipeline
@@ -389,7 +392,8 @@ Average:
 ≈ 97.3% Latency Reduction
 ≈ 36x Faster Retrieval
 ```
-
+#Chat
+<img src="images/pic2.jpg" width="700">
 ---
 
 # 📊 Retrieval Evaluation
