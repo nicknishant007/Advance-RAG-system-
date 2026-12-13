@@ -516,3 +516,78 @@ textarea::placeholder { color: var(--slate); opacity: .6; }
   .sources-panel { display: none; }
   .msg-row { padding: 4px 14px; }
 }
+
+/* =========================================================
+   DOCUMENT INGESTION STATUS
+   ========================================================= */
+
+
+/* Pending documents */
+
+.doc-item[data-status="pending"] {
+
+    border-left: 5px solid var(--amber);
+}
+
+
+/* Uploading documents */
+
+.doc-item[data-status="uploading"] {
+
+    border-left: 5px solid var(--purple);
+}
+
+
+/* Running ingestion */
+
+.doc-item[data-status="running"] {
+
+    border-left: 5px solid var(--purple);
+}
+
+
+/* Successfully indexed */
+
+.doc-item[data-status="completed"] {
+
+    border-left: 5px solid var(--green);
+}
+
+
+/* Failed ingestion */
+
+.doc-item[data-status="failed"] {
+
+    border-left: 5px solid var(--red);
+}
+
+
+/* Duplicate documents or unknown status */
+
+.doc-item[data-status="unknown"],
+.doc-item[data-status="skipped"] {
+
+    border-left: 5px solid var(--amber);
+}
+
+
+/* Resume polling button */
+
+.doc-resume {
+
+    margin-top: 6px;
+
+    font-size: 10px;
+
+    padding: 3px 6px;
+
+    color: var(--ink);
+
+    background: var(--surface);
+
+    border: 1px solid var(--ink);
+
+    border-radius: 4px;
+
+    cursor: pointer;
+}

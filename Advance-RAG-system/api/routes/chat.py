@@ -1,4 +1,5 @@
 import json
+import asyncio
 import traceback
 from typing import Optional
 
@@ -143,9 +144,11 @@ async def retrieve(req: ChatRequest):
 
     try:
 
-        docs = RAGService.retrieve_sources(
+        docs = await asyncio.to_thread(
+
+            RAGService.retrieve_sources,
             question=question,
-            top_k=req.top_k,
+            top_k=req.top_k
         )
 
         return JSONResponse({

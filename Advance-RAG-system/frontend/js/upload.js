@@ -1,165 +1,686 @@
-/**
- * frontend/js/upload.js
- * ----------------------
- * Handles the "Add Document" feature:
- *   - Drag-and-drop onto the drop zone
- *   - Click-to-open file picker
- *   - POST /ingest/upload  for each file
- *   - Show upload progress (loading → success/error/skipped)
- *   - Add the file to the Knowledge Base list in the sidebar
- *
- * CONNECTED TO (on the backend):
- *   POST /ingest/upload
- *       → api/routes/ingest.py  →  IngestService.save_uploaded_file()
- *       → IngestService.process_single_file()
- *       → app/ingestion/queue/worker.py → Worker.process()
- *           which runs: extract → clean → chunk → embed → store in Qdrant + BM25
- *
- * Response JSON:
- *   {
- *     "status":         "success" | "skipped" | "error",
- *     "file":           "document.pdf",
- *     "chunks_created": 42,
- *     "skipped":        false,
- *     "message":        "Ingested 42 chunks from 'document.pdf'."
- *   }
- */
-
 'use strict';
 
 const Upload = (() => {
 
-  /* ── Icon + CSS class mapping by extension ────────────────────────────────── */
-  const EXT_META = {
-    pdf:  { icon: '📕', cls: 'pdf'  },
-    docx: { icon: '📘', cls: 'docx' },
-    csv:  { icon: '📊', cls: 'csv'  },
-    txt:  { icon: '📄', cls: 'txt'  },
-    jpg:  { icon: '🖼',  cls: 'img'  },
-    jpeg: { icon: '🖼',  cls: 'img'  },
-    png:  { icon: '🖼',  cls: 'img'  },
-  };
+    const EXT_META = {
+        pdf:  { icon: '📕', cls: 'pdf' },
+        docx: { icon: '📘', cls: 'docx' },
+        csv:  { icon: '📊', cls: 'csv' },
+        txt:  { icon: '📄', cls: 'txt' },
+        jpg:  { icon: '🖼', cls: 'img' },
+        jpeg: { icon: '🖼', cls: 'img' },
+        png:  { icon: '🖼', cls: 'img' },
+    };
 
-  function getExt(filename) {
-    return filename.split('.').pop().toLowerCase();
-  }
+    const MAX_FILE_SIZE = 20 * 1024 * 1024;
 
-  function getMeta(filename) {
-    return EXT_META[getExt(filename)] || { icon: '📄', cls: 'txt' };
-  }
+    const POLL_MS = 2000;
 
-  /** Format bytes to human-readable string */
-  function formatSize(bytes) {
-    if (bytes < 1024)       return `${bytes} B`;
-    if (bytes < 1024*1024)  return `${(bytes/1024).toFixed(1)} KB`;
-    return `${(bytes/1024/1024).toFixed(1)} MB`;
-  }
+    const MAX_POLL_ERRORS = 5;
 
-  /* ── Status display ─────────────────────────────────────────────────────── */
+    const sleep = ms => new Promise(
+        resolve => setTimeout(resolve, ms)
+    );
 
-  const statusEl = document.getElementById('uploadStatus');
 
-  function showStatus(type, message) {
-    statusEl.className = `upload-status ${type}`;
-    statusEl.textContent = message;
-    if (type !== 'loading') {
-      // Auto-hide after 5 seconds
-      setTimeout(() => { statusEl.style.display = 'none'; }, 5000);
-    }
-  }
+    // =====================================================
+    // USER IDENTITY - LOCAL TESTING ONLY
+    // =====================================================
 
-  /* ── Sidebar docs list ───────────────────────────────────────────────────── */
+    const userId = (() => {
 
-  function addToDocsList(filename, chunks, skipped) {
-    const listEl = document.getElementById('docsList');
+        const key = 'rag-demo-user-id';
 
-    // Remove the "No documents yet" placeholder if present
-    const empty = listEl.querySelector('.docs-empty');
-    if (empty) empty.remove();
+        const makeId = () =>
+            `demo-${globalThis.crypto?.randomUUID?.() ||
+            `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
 
-    const { icon, cls } = getMeta(filename);
-    const item = document.createElement('div');
-    item.className = 'doc-item';
-    item.innerHTML = `
-      <div class="doc-icon ${cls}">${icon}</div>
-      <div class="doc-info">
-        <div class="doc-name" title="${filename}">${filename}</div>
-        <div class="doc-chunks">
-          ${skipped
-            ? '⚠ Already indexed'
-            : chunks > 0
-              ? `${chunks} chunks indexed`
-              : 'Processed'
-          }
-        </div>
-      </div>
-    `;
-    listEl.appendChild(item);
-  }
+        try {
 
-  /* ── Upload a single file ─────────────────────────────────────────────────── */
+            let id = sessionStorage.getItem(key);
 
-  async function uploadFile(file, apiBase) {
-    showStatus('loading', `Uploading "${file.name}"…`);
+            if (!id) {
 
-    const formData = new FormData();
-    formData.append('file', file);
+                id = makeId();
 
-    try {
-      const res  = await fetch(`${apiBase}/ingest/upload`, {
-        method: 'POST',
-        body:   formData,
-        // NOTE: do NOT set Content-Type here — browser sets it with the boundary
-      });
+                sessionStorage.setItem(key, id);
+            }
 
-      const data = await res.json();
+            return id;
 
-      if (res.ok) {
-        if (data.skipped) {
-          showStatus('skipped', `⚠ ${data.message}`);
-        } else {
-          showStatus('success', `✓ ${data.message}`);
+        } catch (_) {
+
+            return makeId();
         }
-        addToDocsList(data.file, data.chunks_created, data.skipped);
-      } else {
-        showStatus('error', `✗ ${data.detail || 'Upload failed.'}`);
-      }
 
-    } catch (err) {
-      showStatus('error', '✗ Cannot reach API — is it running?');
+    })();
+
+
+    const headers = {
+        'X-User-ID': userId
+    };
+
+
+    const statusEl = document.getElementById(
+        'uploadStatus'
+    );
+
+    const listEl = document.getElementById(
+        'docsList'
+    );
+
+
+    let pendingUploads = 0;
+
+    let tracked = 0;
+
+    let statusTimer;
+
+    // Sequential HTTP uploads,
+    // but concurrent backend ingestion
+    let uploadTail = Promise.resolve();
+
+
+    // =====================================================
+    // GLOBAL UPLOAD STATUS
+    // =====================================================
+
+    function showStatus(type, message) {
+
+        clearTimeout(statusTimer);
+
+        statusEl.style.removeProperty('display');
+
+        statusEl.className = `upload-status ${type}`;
+
+        statusEl.textContent = message;
+
+        if (type !== 'loading') {
+
+            statusTimer = setTimeout(() => {
+
+                statusEl.style.display = 'none';
+
+            }, 5000);
+        }
     }
-  }
 
-  /* ── Init: wire up drop zone + file input ────────────────────────────────── */
 
-  function init(apiBase) {
-    const dropZone  = document.getElementById('dropZone');
-    const fileInput = document.getElementById('fileInput');
+    function refreshSummary() {
 
-    // File picker trigger
-    fileInput.addEventListener('change', () => {
-      Array.from(fileInput.files).forEach(f => uploadFile(f, apiBase));
-      fileInput.value = '';   // reset so same file can be re-uploaded if needed
-    });
+        if (pendingUploads || tracked) {
 
-    // Drag-over visual feedback
-    dropZone.addEventListener('dragover', e => {
-      e.preventDefault();
-      dropZone.classList.add('drag-over');
-    });
+            showStatus(
+                'loading',
+                `${pendingUploads} awaiting upload · ` +
+                `${tracked} tracking ingestion`
+            );
 
-    dropZone.addEventListener('dragleave', () => {
-      dropZone.classList.remove('drag-over');
-    });
+        } else {
 
-    // Drop
-    dropZone.addEventListener('drop', e => {
-      e.preventDefault();
-      dropZone.classList.remove('drag-over');
-      Array.from(e.dataTransfer.files).forEach(f => uploadFile(f, apiBase));
-    });
-  }
+            showStatus(
+                'success',
+                'No active uploads or status checks. ' +
+                'See document results below.'
+            );
+        }
+    }
 
-  return { init };
+
+    // =====================================================
+    // FILE EXTENSION
+    // =====================================================
+
+    function getExt(filename) {
+
+        return filename.includes('.')
+            ? filename.split('.').pop().toLowerCase()
+            : '';
+    }
+
+
+    // =====================================================
+    // CREATE DOCUMENT ROW
+    // =====================================================
+
+    function createDocumentRow(filename) {
+
+        listEl.querySelector('.docs-empty')?.remove();
+
+        const meta = EXT_META[getExt(filename)] || {
+            icon: '📄',
+            cls: 'txt'
+        };
+
+
+        const item = document.createElement('div');
+
+        item.className = 'doc-item';
+
+
+        const icon = document.createElement('div');
+
+        icon.className = `doc-icon ${meta.cls}`;
+
+        icon.textContent = meta.icon;
+
+
+        const info = document.createElement('div');
+
+        info.className = 'doc-info';
+
+
+        const name = document.createElement('div');
+
+        name.className = 'doc-name';
+
+        name.title = filename;
+
+        name.textContent = filename;
+
+
+        const state = document.createElement('div');
+
+        state.className = 'doc-chunks';
+
+        state.setAttribute('aria-live', 'polite');
+
+
+        info.append(name, state);
+
+        item.append(icon, info);
+
+        listEl.appendChild(item);
+
+
+        return {
+            item,
+            info,
+            state
+        };
+    }
+
+
+    // =====================================================
+    // UPDATE DOCUMENT STATUS
+    // =====================================================
+
+    function setState(row, state, message) {
+
+        row.item.dataset.status = state;
+
+        row.state.textContent = message;
+    }
+
+
+    // =====================================================
+    // HANDLE API RESPONSE
+    // =====================================================
+
+    async function readResponse(response) {
+
+        const data = await response.json().catch(
+            () => ({})
+        );
+
+        if (!response.ok) {
+
+            const detail =
+                typeof data.detail === 'string'
+                    ? data.detail
+                    : `HTTP ${response.status}`;
+
+            const error = new Error(detail);
+
+            error.status = response.status;
+
+            throw error;
+        }
+
+        return data;
+    }
+
+
+    // =====================================================
+    // RESUME STATUS POLLING
+    // =====================================================
+
+    function addResumeButton(row, taskId, apiBase) {
+
+        const button = document.createElement('button');
+
+        button.type = 'button';
+
+        button.className = 'doc-resume';
+
+        button.textContent = 'Resume status check';
+
+        button.addEventListener('click', () => {
+
+            button.remove();
+
+            startTracking(
+                row,
+                taskId,
+                apiBase
+            );
+
+        }, { once: true });
+
+        row.info.append(button);
+    }
+
+
+    // =====================================================
+    // POLL INGESTION STATUS
+    // =====================================================
+
+    async function pollTask(row, taskId, apiBase) {
+
+        let errors = 0;
+
+        while (true) {
+
+            try {
+
+                const response = await fetch(
+
+                    `${apiBase}/ingest/tasks/` +
+                    encodeURIComponent(taskId),
+
+                    {
+                        headers,
+                        cache: 'no-store',
+                        signal: AbortSignal.timeout(10000)
+                    }
+
+                );
+
+                const data = await readResponse(response);
+
+
+                switch (data.status) {
+
+                    case 'pending':
+
+                        setState(
+                            row,
+                            'pending',
+                            'Waiting in ingestion queue…'
+                        );
+
+                        break;
+
+
+                    case 'running':
+
+                        setState(
+                            row,
+                            'running',
+                            'Processing document…'
+                        );
+
+                        break;
+
+
+                    case 'completed':
+
+                        if (data.chunks_created === 0) {
+
+                            setState(
+                                row,
+                                'skipped',
+                                'No new chunks (already indexed)'
+                            );
+
+                        } else {
+
+                            setState(
+                                row,
+                                'completed',
+                                `${data.chunks_created} chunks indexed`
+                            );
+                        }
+
+                        return;
+
+
+                    case 'skipped':
+
+                        setState(
+                            row,
+                            'skipped',
+                            'Already indexed'
+                        );
+
+                        return;
+
+
+                    case 'failed':
+
+                        setState(
+                            row,
+                            'failed',
+                            data.error || 'Ingestion failed'
+                        );
+
+                        return;
+
+
+                    default:
+
+                        throw new Error(
+                            'Unexpected task status'
+                        );
+                }
+
+                errors = 0;
+
+            } catch (error) {
+
+                // Task records are lost on backend restart
+                if (error.status === 404) {
+
+                    setState(
+                        row,
+                        'unknown',
+                        'Task not found — server may have restarted'
+                    );
+
+                    return;
+                }
+
+
+                if (
+                    ++errors >= MAX_POLL_ERRORS ||
+                    error.status === 401 ||
+                    error.status === 403
+                ) {
+
+                    setState(
+                        row,
+                        'unknown',
+                        'Status unavailable — ingestion may still be running'
+                    );
+
+                    addResumeButton(
+                        row,
+                        taskId,
+                        apiBase
+                    );
+
+                    return;
+                }
+
+
+                setState(
+                    row,
+                    'unknown',
+                    'Connection interrupted — retrying status…'
+                );
+            }
+
+
+            // Poll every 2 seconds normally.
+            // Increase interval after temporary errors.
+            await sleep(
+                Math.min(
+                    15000,
+                    POLL_MS * 2 ** errors
+                )
+            );
+        }
+    }
+
+
+    // =====================================================
+    // START BACKGROUND POLLING
+    // =====================================================
+
+    function startTracking(row, taskId, apiBase) {
+
+        tracked++;
+
+        refreshSummary();
+
+        void pollTask(
+            row,
+            taskId,
+            apiBase
+
+        ).finally(() => {
+
+            tracked--;
+
+            refreshSummary();
+        });
+    }
+
+
+    // =====================================================
+    // UPLOAD SINGLE FILE
+    // =====================================================
+
+    async function uploadFile(file, row, apiBase) {
+
+        setState(
+            row,
+            'uploading',
+            'Uploading…'
+        );
+
+
+        const formData = new FormData();
+
+        formData.append('file', file);
+
+
+        try {
+
+            const response = await fetch(
+
+                `${apiBase}/ingest/upload`,
+
+                {
+                    method: 'POST',
+                    headers,
+                    body: formData
+                }
+
+            );
+
+            const data = await readResponse(response);
+
+
+            if (
+                response.status !== 202 ||
+                !data.task_id
+            ) {
+
+                throw new Error(
+                    'Unexpected upload response — check backend version'
+                );
+            }
+
+
+            row.item.dataset.taskId = data.task_id;
+
+            setState(
+                row,
+                'pending',
+                'Waiting in ingestion queue…'
+            );
+
+
+            // Do not await ingestion completion.
+            // Start polling independently.
+            startTracking(
+                row,
+                data.task_id,
+                apiBase
+            );
+
+
+        } catch (error) {
+
+            if (error.status) {
+
+                setState(
+                    row,
+                    'failed',
+
+                    error.status === 429
+                        ? 'Queue full — select file again later'
+                        : error.message
+                );
+
+            } else {
+
+                setState(
+                    row,
+                    'unknown',
+                    'Upload outcome unknown — check API before retrying'
+                );
+            }
+
+        } finally {
+
+            pendingUploads--;
+
+            refreshSummary();
+        }
+    }
+
+
+    // =====================================================
+    // FRONTEND UPLOAD QUEUE
+    // =====================================================
+
+    function enqueueFile(file, apiBase) {
+
+        const row = createDocumentRow(
+            file.name
+        );
+
+
+        if (!Object.hasOwn(
+            EXT_META,
+            getExt(file.name)
+        )) {
+
+            setState(
+                row,
+                'failed',
+                'Unsupported file type'
+            );
+
+            return;
+        }
+
+
+        if (
+            file.size === 0 ||
+            file.size > MAX_FILE_SIZE
+        ) {
+
+            setState(
+
+                row,
+
+                'failed',
+
+                file.size === 0
+                    ? 'Empty file'
+                    : 'File exceeds 20 MB'
+            );
+
+            return;
+        }
+
+
+        setState(
+            row,
+            'pending',
+            'Waiting to upload…'
+        );
+
+
+        pendingUploads++;
+
+        refreshSummary();
+
+
+        // Next HTTP upload starts when previous upload
+        // receives a response, not when ingestion finishes.
+        uploadTail = uploadTail.then(
+
+            () => uploadFile(
+                file,
+                row,
+                apiBase
+            )
+        );
+    }
+
+
+    // =====================================================
+    // INITIALIZE UPLOAD MODULE
+    // =====================================================
+
+    function init(apiBase) {
+
+        const dropZone = document.getElementById(
+            'dropZone'
+        );
+
+        const fileInput = document.getElementById(
+            'fileInput'
+        );
+
+
+        // File picker
+        fileInput.addEventListener('change', () => {
+
+            Array.from(fileInput.files).forEach(
+
+                file => enqueueFile(file, apiBase)
+            );
+
+            fileInput.value = '';
+        });
+
+
+        // Drag-over
+        dropZone.addEventListener('dragover', event => {
+
+            event.preventDefault();
+
+            dropZone.classList.add('drag-over');
+        });
+
+
+        // Drag-leave
+        dropZone.addEventListener('dragleave', () => {
+
+            dropZone.classList.remove('drag-over');
+        });
+
+
+        // File drop
+        dropZone.addEventListener('drop', event => {
+
+            event.preventDefault();
+
+            dropZone.classList.remove('drag-over');
+
+            Array.from(event.dataTransfer.files).forEach(
+
+                file => enqueueFile(file, apiBase)
+            );
+        });
+    }
+
+
+    return { init };
 
 })();

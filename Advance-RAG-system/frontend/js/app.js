@@ -16,7 +16,7 @@
 /* ═══════════════════════════════════════════════════════════
    CONFIGURATION — change this if the API runs on a different host/port
 ═══════════════════════════════════════════════════════════ */
-const API_BASE = 'http://localhost:8000';
+const API_BASE = window.location.origin;
 
 
 /* ═══════════════════════════════════════════════════════════

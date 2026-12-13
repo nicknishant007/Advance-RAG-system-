@@ -1,133 +1,276 @@
 import sys
+import asyncio
+import yaml
+
 from pathlib import Path
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+
+from fastapi.middleware.cors import (
+    CORSMiddleware
+)
+
 from fastapi.responses import FileResponse
+
 from fastapi.staticfiles import StaticFiles
 
-# --------------------------------------------------------------------
-# Make project root importable
-# --------------------------------------------------------------------
+
+# ==========================================================
+# PROJECT ROOT
+# ==========================================================
+
 ROOT = Path(__file__).resolve().parent.parent
 
 if str(ROOT) not in sys.path:
+
     sys.path.insert(0, str(ROOT))
 
-# --------------------------------------------------------------------
-# Routers
-# --------------------------------------------------------------------
-from api.routes.chat import router as chat_router
-from api.routes.ingest import router as ingest_router
 
-# --------------------------------------------------------------------
-# Services
-# --------------------------------------------------------------------
-from api.services.ingest_service import IngestService
-from api.services.rag_service import RAGService
+# ==========================================================
+# ROUTERS
+# ==========================================================
+
+from api.routes.chat import (
+    router as chat_router
+)
+
+from api.routes.ingest import (
+    router as ingest_router
+)
 
 
-# ====================================================================
-# Lifespan
-# ====================================================================
+# ==========================================================
+# SERVICES
+# ==========================================================
+
+from api.services.ingest_service import (
+    IngestService
+)
+
+from api.services.rag_service import (
+    RAGService
+)
+
+
+# ==========================================================
+# QUEUE MANAGER
+# ==========================================================
+
+from app.ingestion.queue.queue_manager import (
+    QueueManager
+)
+
+
+# ==========================================================
+# APPLICATION LIFESPAN
+# ==========================================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 
     print("=" * 70)
-    print("🚀 Starting Advance RAG System...")
+
+    print("Starting Advance RAG System...")
+
     print("=" * 70)
+
+
+    # ------------------------------------------------------
+    # 1. Load ingestion configuration
+    # ------------------------------------------------------
+
+    with open(
+
+        ROOT / "configs" / "ingestion.yaml",
+
+        "r",
+
+        encoding="utf-8"
+
+    ) as file:
+
+        config = yaml.safe_load(file)
+
+
+    # ------------------------------------------------------
+    # 2. Initialize SQLite registry
+    # ------------------------------------------------------
+
+    print("Initializing registry...")
+
+    await asyncio.to_thread(
+        IngestService.initialize_registry
+    )
+
+
+    # ------------------------------------------------------
+    # 3. Warm up embedding and reranking models
+    # ------------------------------------------------------
+
+    print("Warming up RAG models...")
+
+    await asyncio.to_thread(
+        RAGService.warmup
+    )
+
+
+    # ------------------------------------------------------
+    # 4. Import existing ingestion worker
+    # ------------------------------------------------------
+
+    from app.ingestion.queue.worker import (
+        Worker
+    )
+
+
+    # ------------------------------------------------------
+    # 5. Initialize ONE shared QueueManager
+    # ------------------------------------------------------
+
+    queue_manager = QueueManager(
+
+        config=config,
+
+        process_file=Worker.process
+
+    )
+
+
+    # ------------------------------------------------------
+    # 6. Initialize ingestion service
+    # ------------------------------------------------------
+
+    ingest_service = IngestService(
+        queue_manager
+    )
+
+
+    # ------------------------------------------------------
+    # 7. Start scheduler and background consumers
+    # ------------------------------------------------------
+
+    await queue_manager.start()
+
+
+    # ------------------------------------------------------
+    # 8. Store shared objects in application state
+    # ------------------------------------------------------
+
+    app.state.queue_manager = queue_manager
+
+    app.state.ingest_service = ingest_service
+
+
+    print(
+        "Maximum ingestion workers:",
+        config["workers"]["max_workers"]
+    )
+
+    print(
+        "Maximum active files per user:",
+        config["scheduler"]["max_active_per_user"]
+    )
+
+    print(
+        "Maximum pending tasks:",
+        config["queue"]["max_pending_tasks"]
+    )
+
+    print("System Ready")
+
+
+    # ------------------------------------------------------
+    # 9. Application running
+    # ------------------------------------------------------
 
     try:
 
-        print("Initializing registry...")
-        IngestService.initialize_registry()
-
-        print("Loading embedding model...")
-        print("Loading reranker model...")
-        RAGService.warmup()
-
-        print("✅ System Ready")
-
-    except Exception as e:
-
-        print("Startup Error")
-        print(e)
-
-    yield
-
-    print("=" * 70)
-    print("Shutting down...")
-    print("=" * 70)
+        yield
 
 
-# ====================================================================
-# FastAPI
-# ====================================================================
+    # ------------------------------------------------------
+    # 10. Graceful shutdown
+    # ------------------------------------------------------
+
+    finally:
+
+        print("Shutting down ingestion workers...")
+
+        await queue_manager.stop()
+
+        print("Shutdown complete.")
+
+
+# ==========================================================
+# FASTAPI APPLICATION
+# ==========================================================
 
 app = FastAPI(
 
     title="Advance RAG System",
 
     description="""
-Hybrid RAG System
+    Hybrid RAG System
 
-• BM25 Retrieval
+    - BM25 Retrieval
+    - Dense Retrieval
+    - MMR
+    - Cross Encoder
+    - Gemini Streaming
+    - Fair Multi-user Ingestion
+    """,
 
-• Dense Retrieval
+    version="2.0.0",
 
-• MMR
+    lifespan=lifespan
 
-• Cross Encoder
-
-• Gemini Streaming
-""",
-
-    version="1.0.0",
-
-    lifespan=lifespan,
 )
 
-# ====================================================================
-# CORS
-# ====================================================================
+
+# ==========================================================
+# CORS - LOCAL DEVELOPMENT
+# ==========================================================
 
 app.add_middleware(
 
     CORSMiddleware,
 
-    allow_origins=[
-        "*"
-    ],
+    allow_origins=["*"],
 
-    allow_credentials=True,
+    allow_credentials=False,
 
     allow_methods=["*"],
 
-    allow_headers=["*"],
+    allow_headers=["*"]
+
 )
 
-# ====================================================================
-# Static Files
-# ====================================================================
+
+# ==========================================================
+# STATIC FILES
+# ==========================================================
 
 FRONTEND = ROOT / "frontend"
 
-print("ROOT:", ROOT)
-print("FRONTEND:", FRONTEND)
-print("FRONTEND EXISTS:", FRONTEND.exists())
-print("STYLE EXISTS:", (FRONTEND / "css" / "style.css").exists())
 
 app.mount(
+
     "/static",
-    StaticFiles(directory=FRONTEND),
-    name="static",
+
+    StaticFiles(
+        directory=FRONTEND
+    ),
+
+    name="static"
+
 )
 
-# ====================================================================
-# Home Page
-# ====================================================================
+
+# ==========================================================
+# HOME PAGE
+# ==========================================================
 
 @app.get("/", include_in_schema=False)
 async def home():
@@ -136,9 +279,10 @@ async def home():
         FRONTEND / "index.html"
     )
 
-# ====================================================================
-# Health
-# ====================================================================
+
+# ==========================================================
+# HEALTH CHECK
+# ==========================================================
 
 @app.get("/health")
 async def health():
@@ -149,13 +293,14 @@ async def health():
 
         "service": "Advance RAG System",
 
-        "version": "1.0.0"
+        "version": "2.0.0"
 
     }
 
-# ====================================================================
-# Routers
-# ====================================================================
+
+# ==========================================================
+# REGISTER ROUTERS
+# ==========================================================
 
 app.include_router(
 
@@ -166,6 +311,7 @@ app.include_router(
     tags=["Chat"]
 
 )
+
 
 app.include_router(
 
