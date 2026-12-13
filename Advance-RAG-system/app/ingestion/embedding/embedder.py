@@ -1,20 +1,32 @@
-from sentence_transformers import ( SentenceTransformer )
+import threading
+
+from sentence_transformers import (
+    SentenceTransformer
+)
 
 
 class Embedder:
 
     _model = None
 
+    # Protect model initialization
+    _init_lock = threading.Lock()
+
     @classmethod
     def load_model(cls):
 
         if cls._model is None:
 
-            cls._model = SentenceTransformer(
-                "BAAI/bge-small-en-v1.5",
-                device="cpu",
-                cache_folder="storage/model_cache"
-            )
+            with cls._init_lock:
+
+                # Check again after acquiring the lock
+                if cls._model is None:
+
+                    cls._model = SentenceTransformer(
+                        "BAAI/bge-small-en-v1.5",
+                        device="cpu",
+                        cache_folder="storage/model_cache"
+                    )
 
     @classmethod
     def embed(cls, texts):
@@ -25,5 +37,5 @@ class Embedder:
             texts,
             batch_size=32,
             normalize_embeddings=True,
-            show_progress_bar=True
+            show_progress_bar=False
         )

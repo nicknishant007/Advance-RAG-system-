@@ -1,5 +1,7 @@
 import os
 import pickle
+import tempfile
+import threading
 
 from pathlib import Path
 from typing import List
@@ -12,19 +14,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent.parent
 
 class BM25Indexer:
 
-    documents: List = []
-
-    tokenized_docs: List = []
-
-    bm25: BM25Okapi | None = None
-
     def __init__(self):
 
-        self.documents = []
+        self.documents: List = []
+        self.tokenized_docs: List = []
+        self.bm25: BM25Okapi | None = None
 
-        self.tokenized_docs = []
-
-        self.bm25 = None
+        # Protect shared index operations
+        self._lock = threading.RLock()
 
         self.storage_path = (
             BASE_DIR
@@ -33,128 +30,177 @@ class BM25Indexer:
             / "bm25_store.pkl"
         )
 
-        os.makedirs(
-            os.path.dirname(self.storage_path),
+        self.storage_path.parent.mkdir(
+            parents=True,
             exist_ok=True
         )
 
         self.load()
 
-    def add_documents(
-        self,
-        chunks
-    ):
+    # ======================================================
+    # ADD DOCUMENTS
+    # ======================================================
 
-        texts = []
+    def add_documents(self, chunks):
 
-        valid_chunks = []
-
-        for chunk in chunks:
-
-            text = chunk.page_content.strip()
-
-            if not text:
-                continue
-
-            texts.append(text)
-
-            valid_chunks.append(chunk)
-
-        if not texts:
-            return
-
-        self.documents.extend(
-            valid_chunks
-        )
-
-        tokenized = [
-
-            text.lower().split()
-
-            for text in texts
-
-        ]
-
-        if not tokenized:
-            return
-
-        self.tokenized_docs.extend(
-            tokenized
-        )
-
-        self.bm25 = BM25Okapi(
-            self.tokenized_docs
-        )
-
-        self.save()
-
-    def search(
-        self,
-        query,
-        top_k=7
-    ):
-
-        if self.bm25 is None:
-            return []
-
-        tokenized_query = (
-            query.lower().split()
-        )
-
-        scores = self.bm25.get_scores(
-            tokenized_query
-        )
-
-        ranked = sorted(
-            zip(
-                self.documents,
-                scores
-            ),
-            key=lambda x: x[1],
-            reverse=True
-        )
-
-        return [
-
+        valid_chunks = [
             chunk
-
-            for chunk, _ in ranked[:top_k]
-
+            for chunk in chunks
+            if chunk.page_content.strip()
         ]
 
-    def save(self):
+        if not valid_chunks:
+            return
+
+        # Only one thread can modify the index at a time
+        with self._lock:
+
+            existing_ids = {
+                chunk.metadata.get("chunk_id")
+                for chunk in self.documents
+                if chunk.metadata.get("chunk_id")
+            }
+
+            new_chunks = []
+
+            for chunk in valid_chunks:
+
+                chunk_id = chunk.metadata.get("chunk_id")
+
+                # Prevent duplicate chunks during retry
+                if chunk_id and chunk_id in existing_ids:
+                    continue
+
+                new_chunks.append(chunk)
+
+                if chunk_id:
+                    existing_ids.add(chunk_id)
+
+            if not new_chunks:
+                return
+
+            documents = self.documents + new_chunks
+
+            tokenized_docs = self.tokenized_docs + [
+                chunk.page_content.strip().lower().split()
+                for chunk in new_chunks
+            ]
+
+            bm25 = BM25Okapi(tokenized_docs)
+
+            # Persist the new index before replacing
+            # the existing in-memory state
+            self._persist(
+                documents,
+                tokenized_docs
+            )
+
+            self.documents = documents
+
+            self.tokenized_docs = tokenized_docs
+
+            self.bm25 = bm25
+
+    # ======================================================
+    # SEARCH
+    # ======================================================
+
+    def search(self, query, top_k=7):
+
+        with self._lock:
+
+            if self.bm25 is None:
+                return []
+
+            tokenized_query = (
+                query.lower().split()
+            )
+
+            scores = self.bm25.get_scores(
+                tokenized_query
+            )
+
+            ranked = sorted(
+                zip(
+                    self.documents,
+                    scores
+                ),
+                key=lambda x: x[1],
+                reverse=True
+            )
+
+            return [
+                chunk
+                for chunk, _ in ranked[:top_k]
+            ]
+
+    # ======================================================
+    # ATOMIC FILE PERSISTENCE
+    # ======================================================
+
+    def _persist(self, documents, tokenized_docs):
 
         data = {
 
-            "documents": self.documents,
+            "documents": documents,
 
-            "tokenized_docs": self.tokenized_docs
+            "tokenized_docs": tokenized_docs
 
         }
 
-        with open(
-            self.storage_path,
-            "wb"
-        ) as f:
+        temp_path = None
 
-            pickle.dump(
-                data,
-                f
+        try:
+
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self.storage_path.parent,
+                delete=False
+            ) as f:
+
+                temp_path = Path(f.name)
+
+                pickle.dump(data, f)
+
+            # Replace original file only after
+            # temporary file is successfully written
+            os.replace(
+                temp_path,
+                self.storage_path
             )
+
+        finally:
+
+            if temp_path and temp_path.exists():
+
+                temp_path.unlink()
+
+    # ======================================================
+    # SAVE
+    # ======================================================
+
+    def save(self):
+
+        with self._lock:
+
+            self._persist(
+                self.documents,
+                self.tokenized_docs
+            )
+
+    # ======================================================
+    # LOAD
+    # ======================================================
 
     def load(self):
 
-        if not os.path.exists(
-            self.storage_path
-        ):
-            return
+        with self._lock:
 
-        if os.path.getsize(
-            self.storage_path
-        ) == 0:
-            return
+            if not self.storage_path.exists():
+                return
 
-        try:
+            if self.storage_path.stat().st_size == 0:
+                return
 
             with open(
                 self.storage_path,
@@ -163,24 +209,37 @@ class BM25Indexer:
 
                 data = pickle.load(f)
 
-            self.documents = data.get(
+            documents = data.get(
                 "documents",
                 []
             )
 
-            self.tokenized_docs = data.get(
+            tokenized_docs = data.get(
                 "tokenized_docs",
                 []
             )
 
-            if self.tokenized_docs:
+            if len(documents) != len(tokenized_docs):
 
-                self.bm25 = BM25Okapi(
-                    self.tokenized_docs
+                raise ValueError(
+                    "Invalid BM25 index"
                 )
 
-        except Exception as e:
-
-            print(
-                f"BM25 load failed: {e}"
+            bm25 = (
+                BM25Okapi(tokenized_docs)
+                if tokenized_docs
+                else None
             )
+
+            self.documents = documents
+
+            self.tokenized_docs = tokenized_docs
+
+            self.bm25 = bm25
+
+
+# ==========================================================
+# ONE SHARED BM25 INSTANCE PER BACKEND PROCESS
+# ==========================================================
+
+bm25_index = BM25Indexer()

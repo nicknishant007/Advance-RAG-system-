@@ -1,12 +1,22 @@
 from pathlib import Path
-import shutil
-import uuid
+from uuid import uuid4
+
+from app.ingestion.pipeline.ingestion_pipeline import (
+    IngestionPipeline
+)
+
+from app.ingestion.registry.registry_manager import (
+    RegistryManager
+)
+
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
 INCOMING_DIR = ROOT / "data" / "incoming"
 
+
 ALLOWED_EXTENSIONS = {
+
     ".pdf",
     ".docx",
     ".csv",
@@ -14,112 +24,127 @@ ALLOWED_EXTENSIONS = {
     ".jpg",
     ".jpeg",
     ".png",
+
 }
 
 
 class IngestService:
 
-    # -------------------------------------------------------
-    # Registry
-    # -------------------------------------------------------
+    def __init__(self, queue_manager):
+
+        self.queue_manager = queue_manager
+
+        self.pipeline = IngestionPipeline(
+            queue_manager
+        )
+
+    # ======================================================
+    # INITIALIZE REGISTRY
+    # ======================================================
 
     @staticmethod
     def initialize_registry():
 
-        try:
+        RegistryManager.initialize()
 
-            from app.ingestion.registry.registry_manager import RegistryManager
+        print("Registry initialized.")
 
-            RegistryManager.initialize()
-
-            print("✅ Registry initialized.")
-
-        except Exception as e:
-
-            print(f"Registry initialization warning: {e}")
-
-    # -------------------------------------------------------
-    # Save Uploaded File
-    # -------------------------------------------------------
+    # ======================================================
+    # SAVE UPLOADED FILE
+    # ======================================================
 
     @staticmethod
-    def save_uploaded_file(filename: str, content: bytes) -> Path:
+    def save_uploaded_file(
+        filename: str,
+        content: bytes
+    ) -> Path:
 
-        INCOMING_DIR.mkdir(parents=True, exist_ok=True)
+        INCOMING_DIR.mkdir(
+            parents=True,
+            exist_ok=True
+        )
 
         filename = Path(filename).name
 
-        destination = INCOMING_DIR / filename
+        original = Path(filename)
 
-        if destination.exists():
+        # Always generate a unique stored filename.
+        # Avoid filename collision between concurrent users.
 
-            stem = destination.stem
-            suffix = destination.suffix
+        destination = INCOMING_DIR / (
+            f"{original.stem}_"
+            f"{uuid4().hex}"
+            f"{original.suffix}"
+        )
 
-            destination = (
-                INCOMING_DIR /
-                f"{stem}_{uuid.uuid4().hex[:8]}{suffix}"
-            )
+        with open(destination, "xb") as f:
 
-        with open(destination, "wb") as f:
             f.write(content)
 
         return destination
 
-    # -------------------------------------------------------
-    # Process One File
-    # -------------------------------------------------------
+    # ======================================================
+    # SUBMIT SINGLE FILE
+    # ======================================================
 
-    @staticmethod
-    def process_single_file(file_path: Path) -> dict:
+    def process_single_file(
+        self,
+        user_id: str,
+        file_path: Path
+    ):
 
-        from app.ingestion.queue.worker import Worker
-
-        chunks = Worker.process(str(file_path))
-
-        skipped = chunks == []
+        task_id = self.pipeline.run(
+            user_id=user_id,
+            file_path=file_path
+        )
 
         return {
+
+            "task_id": task_id,
 
             "file": file_path.name,
 
-            "chunks_created": len(chunks),
+            "status": "pending",
 
-            "skipped": skipped,
-
-            "message": (
-                f"{file_path.name} already exists."
-                if skipped
-                else f"{len(chunks)} chunks indexed."
-            )
+            "message": "Document queued for ingestion."
 
         }
 
-    # -------------------------------------------------------
-    # Full Pipeline
-    # -------------------------------------------------------
+    # ======================================================
+    # FULL PIPELINE
+    # ======================================================
 
-    @staticmethod
-    def run_full_pipeline():
+    async def run_full_pipeline(
+        self,
+        user_id: str,
+        offset=0,
+        limit=25
+    ):
 
-        from app.ingestion.pipeline.ingestion_pipeline import (
-            IngestionPipeline
+        return await self.pipeline.run_all(
+            user_id=user_id,
+            offset=offset,
+            limit=limit
         )
 
-        chunks = IngestionPipeline.run()
+    # ======================================================
+    # GET TASK STATUS
+    # ======================================================
 
-        return {
+    def get_task_status(
+        self,
+        task_id: str,
+        user_id: str
+    ):
 
-            "total_chunks_created": len(chunks),
+        return self.queue_manager.tasks.get_status(
+            task_id=task_id,
+            user_id=user_id
+        )
 
-            "message":
-                f"Indexed {len(chunks)} chunks."
-
-        }
-
-    # -------------------------------------------------------
-    # Validation
-    # -------------------------------------------------------
+    # ======================================================
+    # VALIDATION
+    # ======================================================
 
     @staticmethod
     def validate_extension(filename: str):

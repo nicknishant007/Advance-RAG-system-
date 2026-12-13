@@ -7,7 +7,7 @@ from app.ingestion.vectordb.qdrant_client import (
 )
 
 from app.ingestion.retrieval.bm25_index import (
-    BM25Indexer
+    bm25_index
 )
 
 
@@ -17,7 +17,8 @@ class HybridRetriever:
 
         self.qdrant = QdrantManager()
 
-        self.bm25 = BM25Indexer()
+        # Use the shared BM25 instance
+        self.bm25 = bm25_index
 
     def retrieve(
         self,

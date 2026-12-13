@@ -18,7 +18,17 @@ chunking:
   chunk_overlap: 150
 
 workers:
-  max_workers: 4
+  max_workers: 25
+  consumer_count: 25
+
+queue:
+  max_pending_tasks: 100
+  max_pending_per_user: 25
+
+scheduler:
+  strategy: fair_round_robin
+  max_active_per_user: 4
+  min_target_per_user: 2
 
 retrieval:
 
