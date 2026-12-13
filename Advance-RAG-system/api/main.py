@@ -1,7 +1,3 @@
-"""
-api/main.py
-"""
-
 import sys
 from pathlib import Path
 from contextlib import asynccontextmanager
