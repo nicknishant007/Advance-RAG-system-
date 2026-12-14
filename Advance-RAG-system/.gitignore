@@ -2,3 +2,5 @@
 .venv
 storage/
 __pycache__/
+data/incoming/
+data/processed/
